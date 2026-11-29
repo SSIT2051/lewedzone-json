@@ -1,0 +1,74 @@
+name: Update Lewdzone source
+
+on:
+  schedule:
+    # Every Sunday at 04:17 UTC. Change to "17 4 * * *" for a daily refresh.
+    - cron: "17 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      sitemaps:
+        description: "Number of game sitemaps to scan (empty = all)"
+        required: false
+        default: ""
+      resolve_batch:
+        description: "Tokens revealed per batch"
+        required: false
+        default: "100"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-lewdzone-source
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The token cache is what makes scheduled runs cheap. On a cold cache the
+      # first run reveals every link and can take a couple of hours; later runs
+      # only resolve links for new or changed games.
+      - name: Restore token cache
+        uses: actions/cache@v4
+        with:
+          path: cache/lewdzone_tokens.json
+          key: lewdzone-tokens-${{ github.run_id }}
+          restore-keys: |
+            lewdzone-tokens-
+
+      - name: Build the source
+        env:
+          SITEMAPS: ${{ inputs.sitemaps }}
+          RESOLVE_BATCH: ${{ inputs.resolve_batch || '100' }}
+        run: |
+          args=(--workers 10 --resolve-batch "$RESOLVE_BATCH")
+          if [ -n "$SITEMAPS" ]; then
+            args+=(--sitemaps "$SITEMAPS")
+          fi
+          python3 scripts/build_source.py "${args[@]}"
+
+      - name: Validate the source
+        run: python3 scripts/build_source.py --check --output lewdzone.json
+
+      - name: Commit the updated source
+        run: |
+          git add lewdzone.json
+          if git diff --cached --quiet -- lewdzone.json; then
+            echo "No changes to lewdzone.json"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update Lewdzone source"
+          git push
