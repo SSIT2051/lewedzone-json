@@ -39,10 +39,12 @@ jobs:
       # The token cache is what makes scheduled runs cheap. On a cold cache the
       # first run reveals every link and can take a couple of hours; later runs
       # only resolve links for new or changed games.
-      - name: Restore token cache
+      - name: Restore caches
         uses: actions/cache@v4
         with:
-          path: cache/lewdzone_tokens.json
+          path: |
+            cache/lewdzone_tokens.json
+            cache/link_status.json
           key: lewdzone-tokens-${{ github.run_id }}
           restore-keys: |
             lewdzone-tokens-
@@ -52,7 +54,7 @@ jobs:
           SITEMAPS: ${{ inputs.sitemaps }}
           RESOLVE_BATCH: ${{ inputs.resolve_batch || '100' }}
         run: |
-          args=(--workers 10 --resolve-batch "$RESOLVE_BATCH")
+          args=(--workers 10 --resolve-batch "$RESOLVE_BATCH" --verify-links)
           if [ -n "$SITEMAPS" ]; then
             args+=(--sitemaps "$SITEMAPS")
           fi

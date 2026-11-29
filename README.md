@@ -19,15 +19,20 @@ download from:
 
 | Item | Value |
 | --- | --- |
-| Entries | 19,849 |
-| Download links | 34,557 |
+| Entries | 19,474 |
+| Download links | 24,664 |
+| Pixeldrain | 12,611 |
 | Gofile | 9,176 |
-| Pixeldrain | 13,350 |
-| Datanodes | 5,927 |
-| Mediafire | 2,000 |
-| Vikingfile | 4,104 |
-| Non-Windows entries | 571 (tagged `(Android)`, `(Mac)`, `(Linux)` or `(iOS)`) |
-| Entries without a reported size | 27 (kept as `N/A`) |
+| Datanodes | 1,312 |
+| Vikingfile | 794 |
+| Mediafire | 771 |
+| Non-Windows entries | 509 (tagged `(Android)`, `(Mac)`, `(Linux)` or `(iOS)`) |
+| Entries without a reported size | 26 (kept as `N/A`) |
+
+Pixeldrain and Gofile come first because Hydra resolves them locally and they
+are the most reliable. Datanodes, Vikingfile and Mediafire are kept only for
+games that have no Pixeldrain or Gofile link. The last link check removed 978
+dead links; 375 entries had no working link left and were dropped.
 
 Each entry is one game version. Windows is preferred; if a game has no Windows
 link, the first available platform is used and the platform is appended to the
@@ -68,6 +73,9 @@ python3 scripts/build_source.py --sitemaps 1 --workers 10
 | `--workers N` | Concurrent page fetches. Default: 8. |
 | `--resolve-batch N` | Tokens revealed per batch. Default: 30. |
 | `--all-platforms` | Emit one entry per platform instead of one per game. |
+| `--keep-all-hosters` | Keep Datanodes/Vikingfile/Mediafire even when Pixeldrain or Gofile exists. |
+| `--verify-links` | Check Pixeldrain/Vikingfile/Mediafire links and drop missing files. |
+| `--link-cache PATH` | Link check cache. Default: `cache/link_status.json`. |
 | `--dry-run` | Parse pages and print stats without resolving or writing. |
 | `--allow-small` | Write the file even with fewer than 30 entries. |
 | `--output PATH` | Output file. Default: `lewdzone.json`. |
@@ -134,18 +142,25 @@ lower trust status; that is expected.
 5. Only hosters with a Hydra downloader are kept. Split archives, update-only
    files, soundtracks, mods, patches and similar extras are skipped, because a
    single partial file is not a usable download option.
+6. Pixeldrain and Gofile are preferred. Datanodes, Vikingfile and Mediafire are
+   used only when a game has no Pixeldrain or Gofile link. With
+   `--verify-links`, Pixeldrain, Vikingfile and Mediafire pages are checked and
+   files the hoster reports as missing are dropped. Unknown responses and
+   Cloudflare `403`s are kept, so a temporary block does not remove a good link.
 
-Supported hosters: Gofile, Pixeldrain, Datanodes, Mediafire, Vikingfile, Rootz,
+Supported hosters: Pixeldrain, Gofile, Mediafire, Vikingfile, Datanodes, Rootz,
 1fichier, FileKeeper, Archive.org and FuckingFast. In practice Lewdzone
-currently uses the first five.
+currently uses the first five. Pixeldrain and Gofile are the most reliable;
+Mediafire, Vikingfile and Datanodes sit behind bot protection or a server-side
+unlock and fail more often.
 
 ## Updating
 
 ### Automatically with GitHub Actions
 
 The repository ships `.github/workflows/update-source.yml`. It runs every Sunday,
-rebuilds the full source, validates it, and commits `lewdzone.json` when it
-changed.
+rebuilds the full source, checks the links, validates the result, and commits
+`lewdzone.json` when it changed.
 
 Setup:
 
@@ -159,14 +174,15 @@ Setup:
    link and can take a couple of hours. Later runs restore the cache and only
    resolve links for new or changed games.
 
-The workflow uses `actions/cache` for `cache/lewdzone_tokens.json`, so the cache
-survives between runs without being committed. You can also trigger it manually
+The workflow uses `actions/cache` for `cache/lewdzone_tokens.json` and
+`cache/link_status.json`, so both caches survive between runs without being
+committed. Link results are reused for 7 days. You can also trigger it manually
 and pass a smaller `sitemaps` value for a quick test.
 
 ### Manually
 
 ```bash
-python3 scripts/build_source.py
+python3 scripts/build_source.py --verify-links
 ```
 
 The default scans every game sitemap. The token cache makes repeat runs fast.
@@ -181,7 +197,7 @@ log failures; update the selectors in `scripts/build_source.py`.
 - Titles use `Game [version]`, matching how other community sources expose
   versions.
 - `fileSize` is the size reported on the game page. Platform-specific downloads
-  can differ slightly. 27 entries keep `N/A` because the page reports no size;
+  can differ slightly. 26 entries keep `N/A` because the page reports no size;
   the library accepts `N/A`, and other published sources use it too.
 - `uploadDate` uses the page's release date and falls back to the sitemap
   `lastmod` when the page has no date.
@@ -192,8 +208,13 @@ log failures; update the selectors in `scripts/build_source.py`.
   policy. Submitting means you confirm you have the right to publish the source
   and its contents.
 - Some hoster links are already dead when Lewdzone publishes them. The build
-  keeps what the site exposes; dead mirrors are normal for link aggregators and
-  the next run picks up replacements.
+  checks Pixeldrain, Vikingfile and Mediafire and drops files the hoster reports
+  as missing. Datanodes and Gofile cannot be checked cheaply; Datanodes also
+  blocks non-browser requests, so Hydra's server unlock may fail even when the
+  file exists.
+- Hydra's green dot means the hoster is supported, not that the file still
+  exists. A hoster can delete a file at any time; the next build removes it if
+  it is checkable.
 - If Lewdzone returns `403` or `429` during a run, lower `--workers` (for
   example to `5`) and rerun. The token cache keeps the work already done.
 

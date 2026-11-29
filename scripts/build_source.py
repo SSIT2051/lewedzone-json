@@ -55,14 +55,14 @@ SOURCE_DESCRIPTION = (
 # Hosters Hydra can hand to a downloader. ``domains`` are checked against the
 # final URL returned by the interstitial, not against the button label.
 HOSTS: dict[str, dict[str, Any]] = {
-    "gofile": {"label": "Gofile", "domains": ("gofile.io",)},
     "pixeldrain": {"label": "Pixeldrain", "domains": ("pixeldrain.com",)},
-    "datanodes": {"label": "Datanodes", "domains": ("datanodes.to",)},
+    "gofile": {"label": "Gofile", "domains": ("gofile.io",)},
     "mediafire": {"label": "Mediafire", "domains": ("mediafire.com",)},
     "vikingfile": {
         "label": "Vikingfile",
         "domains": ("vikingfile.com", "vik1ngfile.site"),
     },
+    "datanodes": {"label": "Datanodes", "domains": ("datanodes.to",)},
     "rootz": {"label": "Rootz", "domains": ("rootz.so",)},
     "1fichier": {"label": "1fichier", "domains": ("1fichier.com",)},
     "filekeeper": {"label": "FileKeeper", "domains": ("filekeeper.net",)},
@@ -282,6 +282,179 @@ def downloader_for_url(url: str) -> str | None:
             return None
         return name
     return None
+
+
+# Hosters that Hydra resolves locally. They are the most reliable choices, so
+# they are kept ahead of server-unlocked hosters when both are available.
+RELIABLE_HOSTS = frozenset({"pixeldrain", "gofile"})
+
+# Hosters whose file pages can be checked without a browser. Datanodes and
+# gofile are skipped: their APIs require a browser or a guest token.
+CHECKABLE_HOSTS = frozenset({"pixeldrain", "vikingfile", "mediafire"})
+LINK_CACHE_TTL = 7 * 24 * 60 * 60
+
+
+def _http_status(url: str, *, timeout: int = 25, read: int = 20000) -> tuple[int | str, str]:
+    try:
+        request = Request(url, headers=HEADERS)
+        with urlopen(request, timeout=timeout) as response:
+            return response.status, response.read(read).decode("utf-8", "replace")
+    except HTTPError as error:
+        return error.code, error.read(4000).decode("utf-8", "replace")
+    except (URLError, TimeoutError, OSError) as error:
+        return "ERR", f"{type(error).__name__}: {error}"[:120]
+
+
+def link_is_alive(url: str) -> tuple[bool, str]:
+    """Return ``(alive, reason)`` for hosters with a cheap existence check.
+
+    Unknown responses are treated as alive so a temporary hoster outage does
+    not remove a working link from the source.
+    """
+    host = downloader_for_url(url)
+    if host not in CHECKABLE_HOSTS:
+        return True, "skipped"
+
+    if host == "pixeldrain":
+        file_id = urlsplit(url).path.rstrip("/").split("/")[-1]
+        status, body = _http_status(f"https://pixeldrain.com/api/file/{file_id}/info")
+        if status == 404:
+            return False, "404"
+        if status != 200:
+            return True, f"unknown-{status}"
+        try:
+            info = json.loads(body)
+        except json.JSONDecodeError:
+            return True, "ok-unparsed"
+        if info.get("availability") or info.get("can_download") is False:
+            return False, f"unavailable:{info.get('availability')}"
+        return True, "ok"
+
+    status, body = _http_status(url)
+    if host == "vikingfile":
+        if status == 404 or "file not found" in body.lower():
+            return False, "404"
+        return True, "ok" if status == 200 else f"unknown-{status}"
+
+    # mediafire serves a Cloudflare challenge to non-browser clients. A 403 is
+    # therefore inconclusive and must not remove the link.
+    if status == 404:
+        return False, "404"
+    if status == 403:
+        return True, "cloudflare"
+    if status != 200:
+        return True, f"unknown-{status}"
+    lowered = body.lower()
+    for marker in (
+        "file removed",
+        "file has been removed",
+        "invalid or deleted",
+        "no longer available",
+        "file not found",
+        "deleted",
+    ):
+        if marker in lowered:
+            return False, marker
+    return True, "ok"
+
+
+def load_link_cache(path: Path) -> dict[str, dict[str, Any]]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    links = payload.get("links")
+    return links if isinstance(links, dict) else {}
+
+
+def save_link_cache(path: Path, links: dict[str, dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"updated": datetime.now(timezone.utc).isoformat(), "links": links}
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def select_hoster_uris(
+    uris: list[str], *, keep_all_hosters: bool = False
+) -> list[str]:
+    """Prefer local hosters, but keep the rest when nothing else survives."""
+    if keep_all_hosters:
+        return uris
+    reliable = [uri for uri in uris if downloader_for_url(uri) in RELIABLE_HOSTS]
+    return reliable or uris
+
+
+def apply_hoster_policy(
+    entries: list[dict[str, Any]], *, keep_all_hosters: bool = False
+) -> list[dict[str, Any]]:
+    kept: list[dict[str, Any]] = []
+    for entry in entries:
+        uris = select_hoster_uris(
+            entry["uris"], keep_all_hosters=keep_all_hosters
+        )
+        if not uris:
+            continue
+        updated = dict(entry)
+        updated["uris"] = uris
+        kept.append(updated)
+    return kept
+
+
+def verify_entries(
+    entries: list[dict[str, Any]],
+    cache_path: Path,
+    *,
+    workers: int = 8,
+    keep_all_hosters: bool = False,
+) -> list[dict[str, Any]]:
+    """Drop links that the hoster explicitly reports as missing."""
+    cache = load_link_cache(cache_path)
+    now = time.time()
+    urls = sorted({uri for entry in entries for uri in entry["uris"]})
+    pending = [
+        url
+        for url in urls
+        if downloader_for_url(url) in CHECKABLE_HOSTS
+        and (
+            url not in cache
+            or now - float(cache[url].get("checked_at", 0)) > LINK_CACHE_TTL
+        )
+    ]
+
+    if pending:
+        log(f"Checking {len(pending)} links ({len(urls) - len(pending)} cached)...")
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {executor.submit(link_is_alive, url): url for url in pending}
+            for index, future in enumerate(as_completed(futures), start=1):
+                url = futures[future]
+                try:
+                    alive, reason = future.result()
+                except Exception as error:  # noqa: BLE001 - keep the link on any check failure
+                    alive, reason = True, f"error:{type(error).__name__}"
+                cache[url] = {"alive": alive, "reason": reason, "checked_at": now}
+                if index % 2000 == 0:
+                    log(f"  checked {index}/{len(pending)}")
+        save_link_cache(cache_path, cache)
+
+    kept: list[dict[str, Any]] = []
+    removed = 0
+    dropped = 0
+    for entry in entries:
+        alive = [
+            uri
+            for uri in entry["uris"]
+            if cache.get(uri, {}).get("alive", True)
+        ]
+        uris = select_hoster_uris(alive, keep_all_hosters=keep_all_hosters)
+        removed += len(entry["uris"]) - len(uris)
+        if not uris:
+            dropped += 1
+            continue
+        updated = dict(entry)
+        updated["uris"] = uris
+        kept.append(updated)
+
+    log(f"Link check removed {removed} dead links and {dropped} empty entries")
+    return kept
 
 
 def label_remainder(host: str, label: str) -> str:
@@ -583,6 +756,7 @@ def build_entries(
                 url = best[host][1]
                 if url not in uris:
                     uris.append(url)
+
             if not uris:
                 continue
 
@@ -665,6 +839,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=8, help="page fetch workers")
     parser.add_argument("--resolve-batch", type=int, default=30, help="tokens resolved per batch")
     parser.add_argument("--all-platforms", action="store_true", help="emit one entry per platform")
+    parser.add_argument(
+        "--keep-all-hosters",
+        action="store_true",
+        help="keep datanodes/vikingfile/mediafire even when pixeldrain or gofile is available",
+    )
+    parser.add_argument(
+        "--verify-links",
+        action="store_true",
+        help="check pixeldrain/vikingfile/mediafire links and drop missing files",
+    )
+    parser.add_argument(
+        "--link-cache",
+        type=Path,
+        default=Path("cache/link_status.json"),
+        help="link verification cache",
+    )
     parser.add_argument("--dry-run", action="store_true", help="parse pages but do not resolve or write")
     parser.add_argument("--allow-small", action="store_true", help="write even with fewer than 30 games")
     parser.add_argument("--check", action="store_true", help="validate --output instead of building")
@@ -755,6 +945,17 @@ def main() -> int:
             batch_size=args.resolve_batch,
         )
         entries = build_entries(games, cache, all_platforms=args.all_platforms)
+
+    if args.verify_links:
+        entries = verify_entries(
+            entries,
+            args.link_cache,
+            keep_all_hosters=args.keep_all_hosters,
+        )
+    else:
+        entries = apply_hoster_policy(
+            entries, keep_all_hosters=args.keep_all_hosters
+        )
 
     problems = validate(entries)
     if len(entries) < 30 and not args.allow_small:
