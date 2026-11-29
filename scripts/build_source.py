@@ -132,7 +132,24 @@ def fetch(url: str, *, retries: int = 4, timeout: int = 45) -> str:
             request = Request(url, headers=HEADERS)
             with urlopen(request, timeout=timeout) as response:
                 return response.read().decode("utf-8", "ignore")
-        except (HTTPError, URLError, TimeoutError, OSError) as error:
+        except HTTPError as error:
+            last_error = error
+            if attempt + 1 < retries:
+                retry_after = ""
+                if error.headers:
+                    retry_after = (error.headers.get("Retry-After") or "").strip()
+                if error.code == 429:
+                    delay = (
+                        float(retry_after)
+                        if retry_after.isdigit()
+                        else 30.0 * (attempt + 1)
+                    )
+                elif error.code in (403, 503):
+                    delay = 15.0 * (attempt + 1)
+                else:
+                    delay = 1.5 * (attempt + 1) + random.random()
+                time.sleep(min(delay, 120.0))
+        except (URLError, TimeoutError, OSError) as error:
             last_error = error
             if attempt + 1 < retries:
                 time.sleep(1.5 * (attempt + 1) + random.random())
