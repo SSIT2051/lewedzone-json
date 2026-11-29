@@ -855,6 +855,34 @@ def parse_args() -> argparse.Namespace:
         default=Path("cache/link_status.json"),
         help="link verification cache",
     )
+    parser.add_argument(
+        "--incremental",
+        action="store_true",
+        help="only fetch game pages whose sitemap lastmod changed",
+    )
+    parser.add_argument(
+        "--state",
+        type=Path,
+        default=Path("cache/lastmods.json"),
+        help="sitemap lastmod state for incremental updates",
+    )
+    parser.add_argument(
+        "--max-changed",
+        type=int,
+        default=0,
+        help="cap incremental page fetches per run (0 = no cap)",
+    )
+    parser.add_argument(
+        "--page-delay",
+        type=float,
+        default=0.0,
+        help="seconds to wait before each page fetch",
+    )
+    parser.add_argument(
+        "--prune-cache",
+        action="store_true",
+        help="drop cache entries for games and links no longer in the source",
+    )
     parser.add_argument("--dry-run", action="store_true", help="parse pages but do not resolve or write")
     parser.add_argument("--allow-small", action="store_true", help="write even with fewer than 30 games")
     parser.add_argument("--check", action="store_true", help="validate --output instead of building")
@@ -882,48 +910,76 @@ def check_source(path: Path) -> int:
     return 0
 
 
-def load_game(item: tuple[str, str | None]) -> dict[str, Any] | None:
+def load_game(
+    item: tuple[str, str | None], page_delay: float = 0.0
+) -> dict[str, Any] | None:
     url, lastmod = item
+    if page_delay > 0:
+        time.sleep(page_delay + random.random() * page_delay)
     return parse_game(url, fetch(url), lastmod)
 
 
-def main() -> int:
-    args = parse_args()
+def normalize_lastmod(value: str | None) -> str:
+    return (value or "")[:10]
 
-    if args.check:
-        return check_source(args.output)
 
-    log("Discovering game pages...")
-    game_urls = discover_game_urls(args.sitemaps, args.limit)
-    log(f"Found {len(game_urls)} game pages")
+def load_lastmods(path: Path) -> dict[str, str]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    games = payload.get("games")
+    if not isinstance(games, dict):
+        return {}
+    return {str(url): str(lastmod) for url, lastmod in games.items()}
 
+
+def save_lastmods(path: Path, lastmods: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "updated": datetime.now(timezone.utc).isoformat(),
+        "games": lastmods,
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def load_existing_entries(path: Path) -> list[dict[str, Any]]:
+    try:
+        source = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    entries = source.get("downloads")
+    return entries if isinstance(entries, list) else []
+
+
+def parse_games(
+    items: list[tuple[str, str | None]], *, workers: int, page_delay: float = 0.0
+) -> list[dict[str, Any]]:
     games: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=args.workers) as executor:
-        futures = {executor.submit(load_game, item): item[0] for item in game_urls}
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {
+            executor.submit(load_game, item, page_delay): item[0] for item in items
+        }
         for index, future in enumerate(as_completed(futures), start=1):
             url = futures[future]
             try:
                 game = future.result()
             except RuntimeError as error:
-                log(f"  [{index}/{len(game_urls)}] failed {url}: {error}")
+                log(f"  [{index}/{len(items)}] failed {url}: {error}")
                 continue
             if game:
                 games.append(game)
-            if index % 25 == 0 or index == len(game_urls):
-                log(f"  parsed {index}/{len(game_urls)} pages ({len(games)} with supported hosters)")
+            if index % 25 == 0 or index == len(items):
+                log(
+                    f"  parsed {index}/{len(items)} pages "
+                    f"({len(games)} with supported hosters)"
+                )
+    return games
 
-    log(f"Parsed {len(games)} games with at least one supported hoster")
-    if args.dry_run:
-        platforms: dict[str, int] = defaultdict(int)
-        hosts: dict[str, int] = defaultdict(int)
-        for game in games:
-            for candidate in game["candidates"]:
-                platforms[candidate["platform"]] += 1
-                hosts[candidate["host"]] += 1
-        log(f"  platforms: {dict(platforms)}")
-        log(f"  hosters: {dict(hosts)}")
-        return 0
 
+def build_from_games(
+    games: list[dict[str, Any]], args: argparse.Namespace
+) -> list[dict[str, Any]]:
     cache = load_cache(args.cache)
     resolve_tokens(
         select_primary_tokens(games, all_platforms=args.all_platforms),
@@ -939,7 +995,9 @@ def main() -> int:
     if missing:
         log(f"Resolving backup links for {len(missing)} games without a usable link...")
         resolve_tokens(
-            select_backup_tokens([game for game in games if game["url"] in missing], cache),
+            select_backup_tokens(
+                [game for game in games if game["url"] in missing], cache
+            ),
             cache,
             args.cache,
             batch_size=args.resolve_batch,
@@ -947,16 +1005,29 @@ def main() -> int:
         entries = build_entries(games, cache, all_platforms=args.all_platforms)
 
     if args.verify_links:
-        entries = verify_entries(
+        return verify_entries(
             entries,
             args.link_cache,
             keep_all_hosters=args.keep_all_hosters,
         )
-    else:
-        entries = apply_hoster_policy(
-            entries, keep_all_hosters=args.keep_all_hosters
-        )
+    return apply_hoster_policy(entries, keep_all_hosters=args.keep_all_hosters)
 
+
+def merge_entries(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[str, tuple[str, ...]]] = set()
+    merged: list[dict[str, Any]] = []
+    for entries in groups:
+        for entry in entries:
+            key = (str(entry.get("title")), tuple(entry.get("uris") or []))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(entry)
+    merged.sort(key=lambda entry: str(entry.get("title", "")).casefold())
+    return merged
+
+
+def write_source(entries: list[dict[str, Any]], args: argparse.Namespace) -> int:
     problems = validate(entries)
     if len(entries) < 30 and not args.allow_small:
         for problem in problems:
@@ -966,7 +1037,9 @@ def main() -> int:
 
     source = {"name": SOURCE_NAME, "downloads": entries}
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(source, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    args.output.write_text(
+        json.dumps(source, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
 
     hosts: dict[str, int] = defaultdict(int)
     for entry in entries:
@@ -981,6 +1054,139 @@ def main() -> int:
         for problem in problems:
             log(f"  - {problem}")
     return 0
+
+
+def prune_caches(
+    args: argparse.Namespace,
+    games: list[dict[str, Any]],
+    entries: list[dict[str, Any]],
+) -> None:
+    valid_tokens = {
+        candidate["token"]
+        for game in games
+        for candidate in game["candidates"]
+    }
+    cache = load_cache(args.cache)
+    tokens = {
+        token: url for token, url in cache.items() if token in valid_tokens
+    }
+    if len(tokens) != len(cache):
+        save_cache(args.cache, tokens)
+        log(f"Pruned {len(cache) - len(tokens)} token cache entries")
+
+    links = load_link_cache(args.link_cache)
+    current_links = {uri for entry in entries for uri in entry["uris"]}
+    kept = {url: value for url, value in links.items() if url in current_links}
+    if len(kept) != len(links):
+        save_link_cache(args.link_cache, kept)
+        log(f"Pruned {len(links) - len(kept)} link cache entries")
+
+
+def run_incremental(
+    game_urls: list[tuple[str, str | None]], args: argparse.Namespace
+) -> int:
+    current = {
+        url: normalize_lastmod(lastmod) for url, lastmod in game_urls
+    }
+    state = load_lastmods(args.state)
+    if not state:
+        log("No incremental state yet; saving the current sitemap as the baseline.")
+        log("The next daily run will pick up changes from that baseline.")
+        if not args.dry_run:
+            save_lastmods(args.state, current)
+        return 0
+
+    pending = [
+        (url, lastmod)
+        for url, lastmod in game_urls
+        if state.get(url) != current[url]
+    ]
+    log(f"Incremental: {len(pending)} of {len(game_urls)} game pages changed")
+
+    changed = pending
+    if args.max_changed and len(pending) > args.max_changed:
+        changed = pending[: args.max_changed]
+        log(
+            f"Capping this run at {args.max_changed} pages; "
+            f"{len(pending) - len(changed)} will wait for the next run."
+        )
+
+    changed_urls = {url for url, _ in changed}
+    if not changed:
+        log("Nothing to update")
+        if not args.dry_run:
+            save_lastmods(
+                args.state, {url: state.get(url, "") for url in current}
+            )
+        return 0
+    if args.dry_run:
+        return 0
+
+    games = parse_games(
+        changed, workers=args.workers, page_delay=args.page_delay
+    )
+    new_entries = build_from_games(games, args)
+    existing = [
+        entry
+        for entry in load_existing_entries(args.output)
+        if entry.get("repackLinkSource") in current
+        and entry.get("repackLinkSource") not in changed_urls
+    ]
+    entries = merge_entries(existing, new_entries)
+    log(
+        f"Kept {len(existing)} existing entries; "
+        f"built {len(new_entries)} for changed pages"
+    )
+
+    code = write_source(entries, args)
+    if code == 0:
+        next_state = {url: state.get(url, "") for url in current}
+        for url, _ in changed:
+            next_state[url] = current[url]
+        save_lastmods(args.state, next_state)
+    return code
+
+
+def main() -> int:
+    args = parse_args()
+
+    if args.check:
+        return check_source(args.output)
+
+    if args.incremental and (args.sitemaps or args.limit):
+        log("--incremental cannot be combined with --sitemaps or --limit")
+        return 2
+
+    log("Discovering game pages...")
+    game_urls = discover_game_urls(args.sitemaps, args.limit)
+    log(f"Found {len(game_urls)} game pages")
+
+    if args.incremental:
+        return run_incremental(game_urls, args)
+
+    games = parse_games(game_urls, workers=args.workers)
+    log(f"Parsed {len(games)} games with at least one supported hoster")
+    if args.dry_run:
+        platforms: dict[str, int] = defaultdict(int)
+        hosts: dict[str, int] = defaultdict(int)
+        for game in games:
+            for candidate in game["candidates"]:
+                platforms[candidate["platform"]] += 1
+                hosts[candidate["host"]] += 1
+        log(f"  platforms: {dict(platforms)}")
+        log(f"  hosters: {dict(hosts)}")
+        return 0
+
+    entries = build_from_games(games, args)
+    code = write_source(entries, args)
+    if code == 0:
+        save_lastmods(
+            args.state,
+            {url: normalize_lastmod(lastmod) for url, lastmod in game_urls},
+        )
+        if args.prune_cache:
+            prune_caches(args, games, entries)
+    return code
 
 
 if __name__ == "__main__":

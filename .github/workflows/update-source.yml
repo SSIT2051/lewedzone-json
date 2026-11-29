@@ -2,16 +2,25 @@ name: Update Lewdzone source
 
 on:
   schedule:
-    # Every Sunday at 04:17 UTC. Change to "17 4 * * *" for a daily refresh.
+    # Daily at 12:00 UTC: update only game pages that changed.
+    - cron: "0 12 * * *"
+    # Weekly full rebuild and maintenance on Sunday at 04:17 UTC.
     - cron: "17 4 * * 0"
   workflow_dispatch:
     inputs:
+      mode:
+        description: "Update mode"
+        type: choice
+        options:
+          - incremental
+          - full
+        default: incremental
       sitemaps:
-        description: "Number of game sitemaps to scan (empty = all)"
+        description: "Number of game sitemaps to scan in full mode (empty = all)"
         required: false
         default: ""
       resolve_batch:
-        description: "Tokens revealed per batch"
+        description: "Tokens revealed per batch in full mode"
         required: false
         default: "100"
 
@@ -45,6 +54,7 @@ jobs:
           path: |
             cache/lewdzone_tokens.json
             cache/link_status.json
+            cache/lastmods.json
           key: lewdzone-tokens-${{ github.run_id }}
           restore-keys: |
             lewdzone-tokens-
@@ -53,11 +63,32 @@ jobs:
         env:
           SITEMAPS: ${{ inputs.sitemaps }}
           RESOLVE_BATCH: ${{ inputs.resolve_batch || '100' }}
+          SCHEDULE: ${{ github.event.schedule }}
+          INPUT_MODE: ${{ inputs.mode }}
         run: |
-          args=(--workers 10 --resolve-batch "$RESOLVE_BATCH" --verify-links)
-          if [ -n "$SITEMAPS" ]; then
-            args+=(--sitemaps "$SITEMAPS")
+          mode="${INPUT_MODE:-incremental}"
+          if [ "$SCHEDULE" = "17 4 * * 0" ]; then
+            mode="full"
           fi
+
+          args=(--verify-links)
+          if [ "$mode" = "incremental" ]; then
+            # Daily run: only changed pages, few workers, a short delay, and a
+            # hard cap so a large site update cannot turn into a request burst.
+            args+=(--incremental --workers 3 --page-delay 0.4 --resolve-batch 20 --max-changed 150)
+            if [ -n "$SITEMAPS" ]; then
+              echo "Ignoring the sitemaps input in incremental mode"
+            fi
+          else
+            # Weekly run: full rebuild, every page and every checkable link,
+            # plus cache cleanup for games and links no longer in the source.
+            args+=(--workers 10 --resolve-batch "$RESOLVE_BATCH" --prune-cache)
+            if [ -n "$SITEMAPS" ]; then
+              args+=(--sitemaps "$SITEMAPS")
+            fi
+          fi
+
+          echo "Update mode: $mode"
           python3 scripts/build_source.py "${args[@]}"
 
       - name: Validate the source

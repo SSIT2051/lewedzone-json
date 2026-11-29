@@ -76,6 +76,11 @@ python3 scripts/build_source.py --sitemaps 1 --workers 10
 | `--keep-all-hosters` | Keep Datanodes/Vikingfile/Mediafire even when Pixeldrain or Gofile exists. |
 | `--verify-links` | Check Pixeldrain/Vikingfile/Mediafire links and drop missing files. |
 | `--link-cache PATH` | Link check cache. Default: `cache/link_status.json`. |
+| `--incremental` | Fetch only game pages whose sitemap `lastmod` changed. |
+| `--state PATH` | Incremental lastmod state. Default: `cache/lastmods.json`. |
+| `--max-changed N` | Cap incremental page fetches per run. Default: `0` (no cap). |
+| `--page-delay SECONDS` | Wait before each page fetch. Default: `0`. |
+| `--prune-cache` | Drop token and link cache entries no longer in the source. |
 | `--dry-run` | Parse pages and print stats without resolving or writing. |
 | `--allow-small` | Write the file even with fewer than 30 entries. |
 | `--output PATH` | Output file. Default: `lewdzone.json`. |
@@ -158,9 +163,18 @@ unlock and fail more often.
 
 ### Automatically with GitHub Actions
 
-The repository ships `.github/workflows/update-source.yml`. It runs every Sunday,
-rebuilds the full source, checks the links, validates the result, and commits
-`lewdzone.json` when it changed.
+The repository ships `.github/workflows/update-source.yml`. It has two schedules:
+
+- **Every day at 12:00 UTC — incremental update.** It reads the sitemap
+  `lastmod` values, fetches only the game pages that changed, and keeps the
+  rest of `lewdzone.json` as it is. The run is capped at 150 pages, uses 3
+  workers, and waits 0.4 seconds before each page fetch, so a normal day does
+  not turn into a request burst. If the site changes more than 150 pages in a
+  day, the rest wait for the next daily run or the weekly full run.
+- **Every Sunday at 04:17 UTC — full rebuild and maintenance.** It fetches every
+  game page, reveals every link, checks every checkable link, drops dead files,
+  refreshes the `lastmod` state, and prunes token and link cache entries that no
+  longer belong to the source.
 
 Setup:
 
@@ -169,25 +183,41 @@ Setup:
 2. Open **Settings → Actions → General → Workflow permissions** and choose
    **Read and write permissions**. The workflow already declares
    `contents: write`, but the repository setting must allow it.
-3. Open the **Actions** tab, select **Update Lewdzone source**, and run it once
-   with **Run workflow**. This first run has no token cache, so it reveals every
-   link and can take a couple of hours. Later runs restore the cache and only
-   resolve links for new or changed games.
+3. Open the **Actions** tab, select **Update Lewdzone source**, choose **full**
+   mode, and run it once. This first run has no token cache, so it reveals every
+   link and can take a couple of hours. It also seeds the `lastmod` state used
+   by the daily runs.
+4. After that, leave the schedule alone. The daily run only touches changed
+   pages, and the weekly run rebuilds everything.
 
-The workflow uses `actions/cache` for `cache/lewdzone_tokens.json` and
-`cache/link_status.json`, so both caches survive between runs without being
-committed. Link results are reused for 7 days. You can also trigger it manually
-and pass a smaller `sitemaps` value for a quick test.
+The workflow uses `actions/cache` for `cache/lewdzone_tokens.json`,
+`cache/link_status.json` and `cache/lastmods.json`, so the caches survive
+between runs without being committed. Link results are reused for 7 days. You
+can also trigger it manually and choose **incremental** or **full**; in full
+mode you can pass a smaller `sitemaps` value for a quick test.
+
+If the daily run starts without a `lastmod` state, it saves the current sitemap
+as a baseline and makes no changes. The next daily run picks up changes from
+that baseline. The weekly full run also refreshes the baseline.
 
 ### Manually
 
+Daily-style incremental update:
+
 ```bash
-python3 scripts/build_source.py --verify-links
+python3 scripts/build_source.py --incremental --max-changed 150 \
+  --workers 3 --page-delay 0.4 --verify-links
 ```
 
-The default scans every game sitemap. The token cache makes repeat runs fast.
-If the site changes its HTML or interstitial API, the parse or reveal step will
-log failures; update the selectors in `scripts/build_source.py`.
+Weekly-style full rebuild:
+
+```bash
+python3 scripts/build_source.py --verify-links --prune-cache
+```
+
+The full command scans every game sitemap. The token cache makes repeat runs
+fast. If the site changes its HTML or interstitial API, the parse or reveal step
+will log failures; update the selectors in `scripts/build_source.py`.
 
 ## Notes and limitations
 
