@@ -357,6 +357,49 @@ def resolve_fileknot(url: str) -> str:
     return url
 
 
+def fileknot_page_url(url: str) -> str | None:
+    """Turn a Fileknot CDN URL back into its download page URL."""
+    parts = urlsplit(url)
+    hostname = (parts.hostname or "").lower()
+    if hostname == "fileknot.io":
+        return url
+    if not hostname.endswith(".fileknot.io"):
+        return None
+    prefix = "/token/download/free"
+    if not parts.path.startswith(prefix):
+        return None
+    return urlunsplit(("https", "fileknot.io", parts.path[len(prefix) :], "", ""))
+
+
+def refresh_fileknot_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Refresh CDN tokens for Fileknot entries already in the source."""
+    pages = sorted(
+        {
+            page
+            for entry in entries
+            for uri in entry.get("uris") or []
+            if (page := fileknot_page_url(uri))
+        }
+    )
+    if not pages:
+        return entries
+
+    log(f"Refreshing {len(pages)} Fileknot download links...")
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        refreshed = dict(zip(pages, pool.map(resolve_fileknot, pages)))
+    for entry in entries:
+        uris = []
+        for uri in entry.get("uris") or []:
+            page = fileknot_page_url(uri)
+            replacement = refreshed.get(page or "")
+            if replacement and (urlsplit(replacement).hostname or "") != "fileknot.io":
+                uris.append(replacement)
+            else:
+                uris.append(uri)
+        entry["uris"] = uris
+    return entries
+
+
 def downloader_for_url(url: str) -> str | None:
     try:
         parsed = urlsplit(url)
@@ -1287,10 +1330,22 @@ def run_incremental(
     changed_urls = {url for url, _ in changed}
     if not changed:
         log("Nothing to update")
-        if not args.dry_run:
-            save_lastmods(
-                args.state, {url: state.get(url, "") for url in current}
-            )
+        if args.dry_run:
+            return 0
+        existing = [
+            entry
+            for entry in load_existing_entries(args.output)
+            if entry.get("repackLinkSource") in current
+        ]
+        before = json.dumps(existing, sort_keys=True)
+        existing = refresh_fileknot_entries(existing)
+        if json.dumps(existing, sort_keys=True) != before:
+            code = write_source(existing, args)
+            if code != 0:
+                return code
+        save_lastmods(
+            args.state, {url: state.get(url, "") for url in current}
+        )
         return 0
     if args.dry_run:
         return 0
@@ -1305,6 +1360,7 @@ def run_incremental(
         if entry.get("repackLinkSource") in current
         and entry.get("repackLinkSource") not in changed_urls
     ]
+    existing = refresh_fileknot_entries(existing)
     entries = merge_entries(existing, new_entries)
     log(
         f"Kept {len(existing)} existing entries; "
@@ -1360,6 +1416,7 @@ def main() -> int:
             for entry in load_existing_entries(args.output)
             if entry.get("repackLinkSource") in current_urls
         ]
+        existing = refresh_fileknot_entries(existing)
         new_sources = {entry.get("repackLinkSource") for entry in entries}
         existing = [
             entry
