@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import base64
 import html
+import http.cookiejar
 import json
 import random
 import re
@@ -30,7 +31,13 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import (
+    HTTPCookieProcessor,
+    HTTPRedirectHandler,
+    Request,
+    build_opener,
+    urlopen,
+)
 
 BASE_URL = "https://lewdzone.com"
 SITEMAP_INDEX = f"{BASE_URL}/sitemap.xml"
@@ -66,6 +73,8 @@ HOSTS: dict[str, dict[str, Any]] = {
     "rootz": {"label": "Rootz", "domains": ("rootz.so",)},
     "1fichier": {"label": "1fichier", "domains": ("1fichier.com",)},
     "filekeeper": {"label": "FileKeeper", "domains": ("filekeeper.net",)},
+    "fileknot": {"label": "Fileknot", "domains": ("fileknot.io",)},
+    "transfaze": {"label": "Transfaze", "domains": ("transfaze.com",)},
     "archive": {"label": "Archive.org", "domains": ("archive.org",)},
     "fuckingfast": {
         "label": "FuckingFast",
@@ -110,11 +119,23 @@ TOKEN_RE = re.compile(
     re.DOTALL,
 )
 
+# Current pages use relative /go/#t= links with lz-dl classes instead of the
+# old downloadLink/d-* markup. The token itself still carries host/platform.
+NEW_TOKEN_RE = re.compile(
+    r'<a\b(?=[^>]*\bclass="[^"]*\blz-dl\b[^"]*")'
+    r'(?=[^>]*\bhref="/go/#t=([^"]+)")[^>]*>(.*?)</a>',
+    re.DOTALL | re.IGNORECASE,
+)
+
 DATE_FORMATS = (
     "%d %B, %Y",
     "%d %B %Y",
     "%B %d, %Y",
     "%B %d %Y",
+    "%d %b, %Y",
+    "%d %b %Y",
+    "%b %d, %Y",
+    "%b %d %Y",
     "%Y-%m-%d",
     "%d/%m/%Y",
     "%d-%m-%Y",
@@ -193,7 +214,8 @@ def clean_title(raw: str) -> str:
         title,
         flags=re.IGNORECASE,
     )
-    title = re.split(r"\s*[-\u2013\u2014]\s*Version\s*:", title, flags=re.IGNORECASE)[0]
+    # Old pages used " - Version:", current pages render a separate pill.
+    title = re.split(r"\s*(?:[-\u2013\u2014]\s*)?Version\s*:", title, flags=re.IGNORECASE)[0]
     title = re.sub(r"\s*(?:free\s+)?download\s*$", "", title, flags=re.IGNORECASE)
     title = re.sub(r"\s+", " ", title).strip(" -\u2013\u2014")
     return title
@@ -249,7 +271,17 @@ def parse_size(page: str) -> str:
         re.IGNORECASE,
     )
     if not match:
-        return "N/A"
+        # Current pages render facts as <dt>Size</dt><dd>5.20 GB</dd>.
+        match = re.search(
+            r"<dt[^>]*>\s*Size\s*</dt>\s*<dd[^>]*>(.*?)</dd>",
+            page,
+            re.DOTALL | re.IGNORECASE,
+        )
+        if not match:
+            return "N/A"
+        value = html.unescape(re.sub(r"<[^>]+>", " ", match.group(1)))
+        value = re.sub(r"\s+", " ", value).strip()
+        return normalize_size(value)
     return normalize_size(match.group(1))
 
 
@@ -274,6 +306,55 @@ def normalize_hoster_url(url: str) -> str:
         if len(segments) >= 3 and segments[0] == "api" and segments[1] == "file":
             parts = parts._replace(path=f"/u/{segments[2]}")
     return urlunsplit(parts)
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def resolve_fileknot(url: str) -> str:
+    """Follow Fileknot's free-download handshake to the CDN file URL."""
+    parts = urlsplit(url)
+    if (parts.hostname or "").lower() not in {"fileknot.io", "www.fileknot.io"}:
+        return url
+    opener = build_opener(
+        HTTPCookieProcessor(http.cookiejar.CookieJar()), _NoRedirect()
+    )
+    request = Request(url, headers=HEADERS)
+    try:
+        with opener.open(request, timeout=45) as response:
+            page = response.read().decode("utf-8", "ignore")
+    except (HTTPError, URLError, TimeoutError):
+        return url
+
+    match = re.search(r'var nextLink = "([^"]+)"', page)
+    if not match:
+        return url
+    try:
+        next_url = json.loads(f'"{match.group(1)}"')
+    except json.JSONDecodeError:
+        return url
+
+    # Fileknot only redirects to its CDN after the 15-second free-download
+    # countdown has elapsed; requesting earlier just returns the page again.
+    time.sleep(16)
+    try:
+        with opener.open(Request(next_url, headers=HEADERS), timeout=45) as response:
+            location = response.geturl()
+            content_type = response.headers.get("Content-Type", "")
+    except HTTPError as error:
+        location = error.headers.get("Location", "")
+        content_type = error.headers.get("Content-Type", "")
+    except (URLError, TimeoutError):
+        return url
+
+    hostname = (urlsplit(location).hostname or "").lower()
+    if hostname and hostname != "fileknot.io" and "fileknot.io" in hostname:
+        return location
+    if content_type and not content_type.startswith("text/html"):
+        return location
+    return url
 
 
 def downloader_for_url(url: str) -> str | None:
@@ -303,7 +384,7 @@ def downloader_for_url(url: str) -> str | None:
 
 # Hosters that Hydra resolves locally. They are the most reliable choices, so
 # they are kept ahead of server-unlocked hosters when both are available.
-RELIABLE_HOSTS = frozenset({"pixeldrain", "gofile"})
+RELIABLE_HOSTS = frozenset({"pixeldrain", "gofile", "fileknot"})
 
 # Hosters whose file pages can be checked without a browser. Datanodes and
 # gofile are skipped: their APIs require a browser or a guest token.
@@ -494,21 +575,42 @@ def label_score(remainder: str) -> int:
     return 3
 
 
+def _fact(page: str, label: str) -> str:
+    """Read a <dt>Label</dt><dd>value</dd> fact from the current layout."""
+    match = re.search(
+        rf"<dt[^>]*>\s*{re.escape(label)}\s*</dt>\s*<dd[^>]*>(.*?)</dd>",
+        page,
+        re.DOTALL | re.IGNORECASE,
+    )
+    if not match:
+        return ""
+    value = html.unescape(re.sub(r"<[^>]+>", " ", match.group(1)))
+    return re.sub(r"\s+", " ", value).strip()
+
+
 def parse_game(url: str, page: str, fallback_date: str | None = None) -> dict[str, Any] | None:
     heading = re.search(r"<h1[^>]*>(.*?)</h1>", page, re.DOTALL)
     if not heading:
         return None
 
-    base_title = clean_title(heading.group(1))
+    # Current pages put status/version pills inside the h1. Only the text
+    # before the pill container is the game title.
+    heading_html = re.split(r'<span class="mt-3', heading.group(1), maxsplit=1)[0]
+    base_title = clean_title(heading_html)
     if not base_title:
         return None
 
-    version_match = re.search(r"Current Game Version:\s*([^<(]+)", page, re.IGNORECASE)
-    if version_match:
-        version = clean_version(version_match.group(1))
-    else:
-        fallback = re.search(r"Version:\s*([^<\-\n]+)", page, re.IGNORECASE)
-        version = clean_version(fallback.group(1)) if fallback else ""
+    version = ""
+    for pattern in (
+        r"Current Game Version:\s*([^<(]+)",
+        r"<dt[^>]*>\s*Version\s*</dt>\s*<dd[^>]*>(.*?)</dd>",
+        r"Version:\s*([^<\-\n]+)",
+    ):
+        match = re.search(pattern, page, re.DOTALL | re.IGNORECASE)
+        if match:
+            version = clean_version(match.group(1))
+            if version:
+                break
 
     release_match = re.search(
         r"Release Date:\s*([0-9]{1,2}\s+[A-Za-z]+,?\s+[0-9]{4}|[A-Za-z]+\s+[0-9]{1,2},?\s+[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2})",
@@ -516,10 +618,18 @@ def parse_game(url: str, page: str, fallback_date: str | None = None) -> dict[st
         re.IGNORECASE,
     )
     upload_date = parse_date(release_match.group(1)) if release_match else None
+    if upload_date is None:
+        for label in ("Updated", "Released"):
+            value = _fact(page, label)
+            if value:
+                upload_date = parse_date(value)
+                if upload_date:
+                    break
     if upload_date is None and fallback_date:
         upload_date = fallback_date
 
     candidates: list[dict[str, Any]] = []
+    seen_tokens: set[str] = set()
     current_platform: str | None = None
     for match in TOKEN_RE.finditer(page):
         platform_span, host_class, token, inner = match.groups()
@@ -548,11 +658,49 @@ def parse_game(url: str, page: str, fallback_date: str | None = None) -> dict[st
                 "platform": platform if platform in PLATFORMS else "windows",
                 "score": label_score(remainder),
                 "label": label,
+                "version": str(payload.get("r") or "").strip(),
             }
         )
+        seen_tokens.add(token)
+
+    for match in NEW_TOKEN_RE.finditer(page):
+        token, inner = match.groups()
+        if token in seen_tokens:
+            continue
+        payload = decode_token(token)
+        host = str(payload.get("h") or "").lower()
+        if host not in HOSTS:
+            continue
+
+        platform = str(payload.get("p") or "windows").lower()
+        if platform == "cg":
+            continue
+
+        label = html.unescape(re.sub(r"<[^>]+>", "", inner)).strip()
+        remainder = label_remainder(host, label)
+        if SKIP_LABEL_RE.search(remainder):
+            continue
+
+        candidates.append(
+            {
+                "token": token,
+                "host": host,
+                "platform": platform if platform in PLATFORMS else "windows",
+                "score": label_score(remainder),
+                "label": label,
+                "version": str(payload.get("r") or "").strip(),
+            }
+        )
+        seen_tokens.add(token)
 
     if not candidates:
         return None
+
+    if not version:
+        for candidate in candidates:
+            if candidate.get("version"):
+                version = clean_version(candidate["version"])
+                break
 
     title = f"{base_title} [{version}]" if version else base_title
 
@@ -667,11 +815,19 @@ def resolve_tokens(
             if start and start.get("ok") and start.get("ticket")
         ]
         results = list(executor.map(lambda pair: reveal_token(*pair), pairs))
+        revealed = []
         for (token, _), result in zip(pairs, results):
             if result and result.get("ok") and result.get("url"):
                 url = normalize_hoster_url(str(result["url"]).strip().strip("\r\n"))
-                if url.startswith("http") and downloader_for_url(url):
-                    cache[token] = url
+                revealed.append((token, url))
+        resolved = list(
+            executor.map(
+                lambda pair: (pair[0], resolve_fileknot(pair[1])), revealed
+            )
+        )
+        for token, url in resolved:
+            if url.startswith("http") and downloader_for_url(url):
+                cache[token] = url
 
     with ThreadPoolExecutor(max_workers=batch_size) as executor:
         done = 0
@@ -1195,6 +1351,24 @@ def main() -> int:
         return 0
 
     entries = build_from_games(games, args)
+    # A full rebuild can be rate-limited by the download hoster. Keep entries
+    # for pages that could not be rebuilt instead of shrinking the source.
+    if not args.sitemaps:
+        current_urls = {url for url, _ in game_urls}
+        existing = [
+            entry
+            for entry in load_existing_entries(args.output)
+            if entry.get("repackLinkSource") in current_urls
+        ]
+        new_sources = {entry.get("repackLinkSource") for entry in entries}
+        existing = [
+            entry
+            for entry in existing
+            if entry.get("repackLinkSource") not in new_sources
+        ]
+        if existing:
+            log(f"Keeping {len(existing)} existing entries that were not rebuilt")
+            entries = merge_entries(entries, existing)
     code = write_source(entries, args)
     if code == 0:
         save_lastmods(
