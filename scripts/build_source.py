@@ -425,6 +425,27 @@ def downloader_for_url(url: str) -> str | None:
     return None
 
 
+def is_direct_fileknot(url: str) -> bool:
+    """Fileknot page URLs need a browser handshake; only CDN URLs are usable."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    hostname = (parts.hostname or "").lower()
+    return hostname.endswith(".fileknot.io") and parts.path.startswith(
+        "/token/download/free"
+    )
+
+
+def is_usable_uri(url: str) -> bool:
+    host = downloader_for_url(url)
+    if host is None:
+        return False
+    if host == "fileknot":
+        return is_direct_fileknot(url)
+    return True
+
+
 # Hosters that Hydra resolves locally. They are the most reliable choices, so
 # they are kept ahead of server-unlocked hosters when both are available.
 RELIABLE_HOSTS = frozenset({"pixeldrain", "gofile", "fileknot"})
@@ -518,10 +539,13 @@ def select_hoster_uris(
     uris: list[str], *, keep_all_hosters: bool = False
 ) -> list[str]:
     """Prefer local hosters, but keep the rest when nothing else survives."""
+    usable = [uri for uri in uris if is_usable_uri(uri)]
     if keep_all_hosters:
-        return uris
-    reliable = [uri for uri in uris if downloader_for_url(uri) in RELIABLE_HOSTS]
-    return reliable or uris
+        return usable
+    reliable = [
+        uri for uri in usable if downloader_for_url(uri) in RELIABLE_HOSTS
+    ]
+    return reliable or usable
 
 
 def apply_hoster_policy(
@@ -837,16 +861,28 @@ def resolve_tokens(
     *,
     batch_size: int = 30,
 ) -> None:
+    # Drop stale Fileknot page URLs and other unusable cache entries so they
+    # are retried instead of silently producing undownloadable source entries.
+    for token, url in list(cache.items()):
+        if not is_usable_uri(url):
+            cache.pop(token, None)
+
     pending = sorted({token for token in tokens if token not in cache})
     if not pending:
         return
 
     log(f"Resolving {len(pending)} download tokens ({len(cache)} cached)...")
 
+    def wait_seconds(start: dict[str, Any]) -> int:
+        try:
+            return int(float(start.get("wait") or 3))
+        except (TypeError, ValueError):
+            return 3
+
     def run_batch(batch: list[str]) -> None:
         starts = list(executor.map(start_token, batch))
         waits = [
-            int(start.get("wait") or 3)
+            wait_seconds(start)
             for start in starts
             if start and start.get("ok")
         ]
@@ -869,7 +905,7 @@ def resolve_tokens(
             )
         )
         for token, url in resolved:
-            if url.startswith("http") and downloader_for_url(url):
+            if url.startswith("http") and is_usable_uri(url):
                 cache[token] = url
 
     with ThreadPoolExecutor(max_workers=batch_size) as executor:
@@ -887,8 +923,8 @@ def resolve_tokens(
             log(f"Retrying {len(failed)} unresolved tokens...")
             for offset in range(0, len(failed), max(10, batch_size // 2)):
                 run_batch(failed[offset : offset + max(10, batch_size // 2)])
-            save_cache(cache_path, cache)
-            log(f"  resolved {sum(1 for token in pending if token in cache)}/{len(pending)} tokens")
+        save_cache(cache_path, cache)
+        log(f"  resolved {sum(1 for token in pending if token in cache)}/{len(pending)} tokens")
 
 
 def select_primary_tokens(
@@ -948,7 +984,7 @@ def build_entries(
                 continue
             url = normalize_hoster_url(cached)
             host = downloader_for_url(url)
-            if not host:
+            if not host or not is_usable_uri(url):
                 continue
             resolved[candidate["platform"]].append(
                 (candidate["score"], host, url)
@@ -1010,6 +1046,9 @@ def validate(entries: list[dict[str, Any]]) -> list[str]:
 
     seen: set[tuple[str, tuple[str, ...]]] = set()
     for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            problems.append(f"entry {index}: expected an object")
+            continue
         title = entry.get("title")
         uris = entry.get("uris")
         if not isinstance(title, str) or not title.strip():
@@ -1022,8 +1061,8 @@ def validate(entries: list[dict[str, Any]]) -> list[str]:
         for uri in uris:
             if not isinstance(uri, str) or not uri.startswith("https://"):
                 problems.append(f"entry {index}: invalid uri {uri!r}")
-            elif not downloader_for_url(uri):
-                problems.append(f"entry {index}: unsupported hoster {uri!r}")
+            elif not is_usable_uri(uri):
+                problems.append(f"entry {index}: unsupported or unusable uri {uri!r}")
         file_size = entry.get("fileSize")
         if not isinstance(file_size, str) or not file_size.strip():
             problems.append(f"entry {index}: missing fileSize")
@@ -1111,8 +1150,14 @@ def check_source(path: Path) -> int:
     except (OSError, json.JSONDecodeError) as error:
         log(f"Cannot read {path}: {error}")
         return 1
+    if not isinstance(source, dict):
+        log(f"Cannot read {path}: expected a JSON object")
+        return 1
     name = source.get("name", "")
     entries = source.get("downloads", [])
+    if not isinstance(entries, list):
+        log(f"Cannot read {path}: downloads must be a list")
+        return 1
     problems = validate(entries)
     if not isinstance(name, str) or not name.strip():
         problems.insert(0, "missing source name")
@@ -1164,8 +1209,12 @@ def load_existing_entries(path: Path) -> list[dict[str, Any]]:
         source = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return []
+    if not isinstance(source, dict):
+        return []
     entries = source.get("downloads")
-    return entries if isinstance(entries, list) else []
+    if not isinstance(entries, list):
+        return []
+    return [entry for entry in entries if isinstance(entry, dict)]
 
 
 def parse_games(
@@ -1354,11 +1403,17 @@ def run_incremental(
         changed, workers=args.workers, page_delay=args.page_delay
     )
     new_entries = build_from_games(games, args)
-    existing = [
+    existing_all = [
         entry
         for entry in load_existing_entries(args.output)
         if entry.get("repackLinkSource") in current
-        and entry.get("repackLinkSource") not in changed_urls
+    ]
+    new_sources = {entry.get("repackLinkSource") for entry in new_entries}
+    existing = [
+        entry
+        for entry in existing_all
+        if entry.get("repackLinkSource") not in changed_urls
+        or entry.get("repackLinkSource") not in new_sources
     ]
     existing = refresh_fileknot_entries(existing)
     entries = merge_entries(existing, new_entries)
@@ -1409,30 +1464,36 @@ def main() -> int:
     entries = build_from_games(games, args)
     # A full rebuild can be rate-limited by the download hoster. Keep entries
     # for pages that could not be rebuilt instead of shrinking the source.
-    if not args.sitemaps:
-        current_urls = {url for url, _ in game_urls}
+    # Partial runs (--sitemaps/--limit) must never discard entries outside the
+    # scanned slice, and must not overwrite or prune the full-run state.
+    partial = bool(args.sitemaps or args.limit)
+    current_urls = {url for url, _ in game_urls}
+    if partial:
+        existing = load_existing_entries(args.output)
+    else:
         existing = [
             entry
             for entry in load_existing_entries(args.output)
             if entry.get("repackLinkSource") in current_urls
         ]
-        existing = refresh_fileknot_entries(existing)
-        new_sources = {entry.get("repackLinkSource") for entry in entries}
-        existing = [
-            entry
-            for entry in existing
-            if entry.get("repackLinkSource") not in new_sources
-        ]
-        if existing:
-            log(f"Keeping {len(existing)} existing entries that were not rebuilt")
-            entries = merge_entries(entries, existing)
+    existing = refresh_fileknot_entries(existing)
+    new_sources = {entry.get("repackLinkSource") for entry in entries}
+    existing = [
+        entry
+        for entry in existing
+        if entry.get("repackLinkSource") not in new_sources
+    ]
+    if existing:
+        log(f"Keeping {len(existing)} existing entries that were not rebuilt")
+        entries = merge_entries(entries, existing)
     code = write_source(entries, args)
     if code == 0:
-        save_lastmods(
-            args.state,
-            {url: normalize_lastmod(lastmod) for url, lastmod in game_urls},
-        )
-        if args.prune_cache:
+        if not partial:
+            save_lastmods(
+                args.state,
+                {url: normalize_lastmod(lastmod) for url, lastmod in game_urls},
+            )
+        if args.prune_cache and not partial:
             prune_caches(args, games, entries)
     return code
 

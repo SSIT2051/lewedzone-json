@@ -45,6 +45,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Run tests
+        run: python3 -m unittest discover -s tests -v
+
       # The token cache is what makes scheduled runs cheap. On a cold cache the
       # first run reveals every link and can take a couple of hours; later runs
       # only resolve links for new or changed games.

@@ -13,26 +13,28 @@ a top-level object with `name` and `downloads`, where every download has
 
 ## What the source contains
 
-The current build indexes all 25 game sitemaps (24,006 game pages) and keeps
+The current build indexes all 25 game sitemaps (24,345 game pages) and keeps
 only games that expose at least one link on a hoster Hydra can actually
 download from:
 
 | Item | Value |
 | --- | --- |
-| Entries | 19,474 |
-| Download links | 24,664 |
-| Pixeldrain | 12,611 |
-| Gofile | 9,176 |
-| Datanodes | 1,312 |
-| Vikingfile | 794 |
-| Mediafire | 771 |
-| Non-Windows entries | 509 (tagged `(Android)`, `(Mac)`, `(Linux)` or `(iOS)`) |
+| Entries | 19,790 |
+| Download links | 25,271 |
+| Pixeldrain | 12,829 |
+| Gofile | 9,357 |
+| Datanodes | 1,274 |
+| Vikingfile | 945 |
+| Mediafire | 766 |
+| Fileknot | 100 |
+| Non-Windows entries | 517 (tagged `(Android)`, `(Mac)`, `(Linux)` or `(iOS)`) |
 | Entries without a reported size | 26 (kept as `N/A`) |
 
 Pixeldrain and Gofile come first because Hydra resolves them locally and they
 are the most reliable. Datanodes, Vikingfile and Mediafire are kept only for
-games that have no Pixeldrain or Gofile link. The last link check removed 978
-dead links; 375 entries had no working link left and were dropped.
+games that have no Pixeldrain or Gofile link. Fileknot links are converted from
+their temporary download pages into direct CDN archive URLs before they are
+written, because Hydra cannot complete Fileknot's browser-side countdown.
 
 Each entry is one game version. Windows is preferred; if a game has no Windows
 link, the first available platform is used and the platform is appended to the
@@ -104,6 +106,19 @@ The check enforces the submission rules that can be verified locally:
 - `repackLinkSource` points back to a Lewdzone game page
 - no duplicate entries or duplicate URIs inside an entry
 
+## Tests
+
+The maintenance regression tests use only the standard library and do not
+contact the network:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+They cover Fileknot URL handling, token-cache persistence, failed incremental
+rebuilds, and partial full runs. The GitHub Actions workflow runs them before
+building the source.
+
 ## Submit to the Hydra Library
 
 1. Put `lewdzone.json` on a public URL that returns HTTP 200 without a login.
@@ -134,11 +149,10 @@ lower trust status; that is expected.
 1. `sitemap.xml` lists `lz_games-sitemap.xml` … `lz_games-sitemap25.xml`. The
    script reads the selected sitemaps and collects every `/game/<slug>/` URL.
 2. Each game page is parsed for the `<h1>` title, `Current Game Version`,
-   `Game Size`, `Release Date`, and the platform sections. Download buttons are
-   anchors shaped like
-   `https://lewdzone.com/go/#t=<token>` with a `downloadLink d-<hoster>` class.
-   The token payload also names the hoster and platform, which is used to group
-   links per platform.
+   `Game Size`, `Release Date`, and the platform sections. Current pages use
+   anchors shaped like `/go/#t=<token>` with an `lz-dl` class; the older
+   `downloadLink d-<hoster>` markup is still accepted. The token payload also
+   names the hoster and platform, which is used to group links per platform.
 3. Each token is exchanged through the site's own interstitial API
    (`/go/api.php`, `action=start` → wait → `action=reveal`). The returned URL is
    the real hoster link. Tokens are cached so a rebuild does not repeat this.
@@ -154,10 +168,11 @@ lower trust status; that is expected.
    Cloudflare `403`s are kept, so a temporary block does not remove a good link.
 
 Supported hosters: Pixeldrain, Gofile, Mediafire, Vikingfile, Datanodes, Rootz,
-1fichier, FileKeeper, Archive.org and FuckingFast. In practice Lewdzone
-currently uses the first five. Pixeldrain and Gofile are the most reliable;
-Mediafire, Vikingfile and Datanodes sit behind bot protection or a server-side
-unlock and fail more often.
+1fichier, FileKeeper, Fileknot, Archive.org and FuckingFast. In practice
+Lewdzone currently uses the first six. Pixeldrain and Gofile are the most
+reliable; Mediafire, Vikingfile and Datanodes sit behind bot protection or a
+server-side unlock and fail more often. Fileknot is supported through its
+direct CDN URLs; its temporary tokens are refreshed on every scheduled run.
 
 ## Updating
 
