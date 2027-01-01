@@ -42,6 +42,14 @@ class BuildSourceTests(unittest.TestCase):
         self.assertEqual(source.fileknot_page_url(cdn), page)
         self.assertFalse(source.is_usable_uri(page))
         self.assertTrue(source.is_usable_uri(cdn))
+        self.assertFalse(
+            source.is_usable_uri(
+                "https://transfaze.com/abc/PASEC_v2.3.1.zip.html"
+            )
+        )
+        self.assertFalse(
+            source.is_usable_uri("https://1fichier.com/?abc")
+        )
 
     def test_build_entries_skips_unresolved_fileknot_pages(self):
         entry_game = game(

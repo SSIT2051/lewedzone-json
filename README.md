@@ -19,16 +19,16 @@ download from:
 
 | Item | Value |
 | --- | --- |
-| Entries | 19,790 |
-| Download links | 25,271 |
-| Pixeldrain | 12,829 |
-| Gofile | 9,357 |
-| Datanodes | 1,274 |
-| Vikingfile | 945 |
-| Mediafire | 766 |
-| Fileknot | 100 |
-| Non-Windows entries | 517 (tagged `(Android)`, `(Mac)`, `(Linux)` or `(iOS)`) |
-| Entries without a reported size | 26 (kept as `N/A`) |
+| Entries | 19,548 |
+| Download links | 24,791 |
+| Pixeldrain | 12,308 |
+| Gofile | 9,014 |
+| Datanodes | 1,174 |
+| Vikingfile | 898 |
+| Mediafire | 755 |
+| Fileknot | 642 |
+| Non-Windows entries | 494 (tagged `(Android)`, `(Mac)`, `(Linux)` or `(iOS)`) |
+| Entries without a reported size | 27 (kept as `N/A`) |
 
 Pixeldrain and Gofile come first because Hydra resolves them locally and they
 are the most reliable. Datanodes, Vikingfile and Mediafire are kept only for
@@ -167,8 +167,10 @@ lower trust status; that is expected.
    files the hoster reports as missing are dropped. Unknown responses and
    Cloudflare `403`s are kept, so a temporary block does not remove a good link.
 
-Supported hosters: Pixeldrain, Gofile, Mediafire, Vikingfile, Datanodes, Rootz,
-1fichier, FileKeeper, Fileknot, Archive.org and FuckingFast. In practice
+Recognised hosters: Pixeldrain, Gofile, Mediafire, Vikingfile, Datanodes,
+Rootz, 1fichier, FileKeeper, Fileknot, Archive.org, FuckingFast and Transfaze.
+Only hosters Hydra can resolve without a paid debrid account are written to
+the source; Transfaze and 1fichier are recognised but skipped. In practice
 Lewdzone currently uses the first six. Pixeldrain and Gofile are the most
 reliable; Mediafire, Vikingfile and Datanodes sit behind bot protection or a
 server-side unlock and fail more often. Fileknot is supported through its

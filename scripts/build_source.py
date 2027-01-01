@@ -83,6 +83,24 @@ HOSTS: dict[str, dict[str, Any]] = {
 }
 HOST_ORDER = {name: index for index, name in enumerate(HOSTS)}
 
+# Hosters Hydra can resolve without a paid debrid account. Transfaze and
+# 1fichier are recognised so they can be skipped, but they are not source
+# targets: Hydra has no downloader for them.
+HYDRA_SUPPORTED_HOSTS = frozenset(
+    {
+        "pixeldrain",
+        "gofile",
+        "mediafire",
+        "vikingfile",
+        "datanodes",
+        "rootz",
+        "filekeeper",
+        "fileknot",
+        "archive",
+        "fuckingfast",
+    }
+)
+
 PLATFORMS = {"windows": 0, "linux": 1, "mac": 2, "android": 3, "ios": 4}
 PLATFORM_LABEL = {
     "windows": "Windows",
@@ -439,7 +457,7 @@ def is_direct_fileknot(url: str) -> bool:
 
 def is_usable_uri(url: str) -> bool:
     host = downloader_for_url(url)
-    if host is None:
+    if host is None or host not in HYDRA_SUPPORTED_HOSTS:
         return False
     if host == "fileknot":
         return is_direct_fileknot(url)
@@ -706,7 +724,7 @@ def parse_game(url: str, page: str, fallback_date: str | None = None) -> dict[st
 
         payload = decode_token(token)
         host = str(payload.get("h") or host_class or "").lower()
-        if host not in HOSTS:
+        if host not in HYDRA_SUPPORTED_HOSTS:
             continue
 
         platform = str(payload.get("p") or current_platform or "windows").lower()
@@ -736,7 +754,7 @@ def parse_game(url: str, page: str, fallback_date: str | None = None) -> dict[st
             continue
         payload = decode_token(token)
         host = str(payload.get("h") or "").lower()
-        if host not in HOSTS:
+        if host not in HYDRA_SUPPORTED_HOSTS:
             continue
 
         platform = str(payload.get("p") or "windows").lower()
