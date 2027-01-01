@@ -33,40 +33,33 @@ def game(url: str, tokens: list[str]) -> dict:
 
 
 class BuildSourceTests(unittest.TestCase):
-    def test_fileknot_page_and_cdn_urls_are_distinguished(self):
-        page = "https://fileknot.io/abc/file.zip"
-        cdn = (
-            "https://fs2.fileknot.io/token/download/free/abc/file.zip"
-            "?download_token=deadbeef"
+    def test_unsupported_hosters_are_rejected(self):
+        self.assertTrue(
+            source.is_usable_uri("https://pixeldrain.com/u/abc123")
         )
-        self.assertEqual(source.fileknot_page_url(cdn), page)
-        self.assertFalse(source.is_usable_uri(page))
-        self.assertTrue(source.is_usable_uri(cdn))
+        self.assertTrue(source.is_usable_uri("https://gofile.io/d/abc123"))
+        self.assertFalse(
+            source.is_usable_uri("https://fileknot.io/abc/file.zip")
+        )
+        self.assertFalse(
+            source.is_usable_uri(
+                "https://fs2.fileknot.io/token/download/free/abc/file.zip"
+            )
+        )
         self.assertFalse(
             source.is_usable_uri(
                 "https://transfaze.com/abc/PASEC_v2.3.1.zip.html"
             )
         )
-        self.assertFalse(
-            source.is_usable_uri("https://1fichier.com/?abc")
-        )
+        self.assertFalse(source.is_usable_uri("https://1fichier.com/?abc"))
 
-    def test_build_entries_skips_unresolved_fileknot_pages(self):
-        entry_game = game(
-            "https://lewdzone.com/game/test",
-            ["page-token", "cdn-token"],
-        )
+    def test_build_entries_skips_unsupported_hosters(self):
+        entry_game = game("https://lewdzone.com/game/test", ["token"])
         cache = {
-            "page-token": "https://fileknot.io/abc/file.zip",
-            "cdn-token": (
-                "https://fs2.fileknot.io/token/download/free/abc/file.zip"
-                "?download_token=deadbeef"
-            ),
+            "token": "https://fs2.fileknot.io/token/download/free/abc/file.zip"
         }
         entries = source.build_entries([entry_game], cache, all_platforms=False)
-        self.assertEqual(len(entries), 1)
-        self.assertTrue(source.is_usable_uri(entries[0]["uris"][0]))
-        self.assertIn("download_token", entries[0]["uris"][0])
+        self.assertEqual(entries, [])
 
     def test_resolve_tokens_saves_cache_after_short_run(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -96,7 +89,7 @@ class BuildSourceTests(unittest.TestCase):
                 cache["token"], "https://pixeldrain.com/u/abc123"
             )
 
-    def test_resolve_tokens_retries_unusable_cached_fileknot_page(self):
+    def test_resolve_tokens_replaces_unusable_cached_url(self):
         with tempfile.TemporaryDirectory() as directory:
             cache_path = Path(directory) / "tokens.json"
             cache = {"token": "https://fileknot.io/abc/file.zip"}
@@ -111,17 +104,16 @@ class BuildSourceTests(unittest.TestCase):
                     "reveal_token",
                     return_value={
                         "ok": True,
-                        "url": (
-                            "https://fs2.fileknot.io/token/download/free/abc/"
-                            "file.zip?download_token=deadbeef"
-                        ),
+                        "url": "https://pixeldrain.com/u/abc123",
                     },
                 ),
                 patch.object(source.time, "sleep", return_value=None),
             ):
                 source.resolve_tokens(["token"], cache, cache_path, batch_size=30)
 
-            self.assertTrue(source.is_usable_uri(cache["token"]))
+            self.assertEqual(
+                cache["token"], "https://pixeldrain.com/u/abc123"
+            )
 
     def test_incremental_keeps_old_entry_when_changed_page_fails(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -163,9 +155,6 @@ class BuildSourceTests(unittest.TestCase):
             with (
                 patch.object(source, "parse_games", return_value=[]),
                 patch.object(source, "build_from_games", return_value=[]),
-                patch.object(
-                    source, "refresh_fileknot_entries", side_effect=lambda value: value
-                ),
             ):
                 result = source.run_incremental(game_urls, args)
 
@@ -216,9 +205,6 @@ class BuildSourceTests(unittest.TestCase):
                 ),
                 patch.object(source, "parse_games", return_value=[]),
                 patch.object(source, "build_from_games", return_value=[]),
-                patch.object(
-                    source, "refresh_fileknot_entries", side_effect=lambda value: value
-                ),
                 patch.object(
                     source,
                     "write_source",

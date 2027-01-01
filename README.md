@@ -19,22 +19,20 @@ download from:
 
 | Item | Value |
 | --- | --- |
-| Entries | 19,548 |
-| Download links | 24,791 |
+| Entries | 18,906 |
+| Download links | 24,149 |
 | Pixeldrain | 12,308 |
 | Gofile | 9,014 |
 | Datanodes | 1,174 |
 | Vikingfile | 898 |
 | Mediafire | 755 |
-| Fileknot | 642 |
 | Non-Windows entries | 494 (tagged `(Android)`, `(Mac)`, `(Linux)` or `(iOS)`) |
-| Entries without a reported size | 27 (kept as `N/A`) |
+| Entries without a reported size | 26 (kept as `N/A`) |
 
 Pixeldrain and Gofile come first because Hydra resolves them locally and they
 are the most reliable. Datanodes, Vikingfile and Mediafire are kept only for
-games that have no Pixeldrain or Gofile link. Fileknot links are converted from
-their temporary download pages into direct CDN archive URLs before they are
-written, because Hydra cannot complete Fileknot's browser-side countdown.
+games that have no Pixeldrain or Gofile link. Hosters that Hydra Library does
+not allow are omitted, because one bad URI makes the whole submission fail.
 
 Each entry is one game version. Windows is preferred; if a game has no Windows
 link, the first available platform is used and the platform is appended to the
@@ -115,9 +113,9 @@ contact the network:
 python3 -m unittest discover -s tests -v
 ```
 
-They cover Fileknot URL handling, token-cache persistence, failed incremental
-rebuilds, and partial full runs. The GitHub Actions workflow runs them before
-building the source.
+They cover allowed and rejected hosters, token-cache persistence, failed
+incremental rebuilds, and partial full runs. The GitHub Actions workflow runs
+them before building the source.
 
 ## Submit to the Hydra Library
 
@@ -167,14 +165,17 @@ lower trust status; that is expected.
    files the hoster reports as missing are dropped. Unknown responses and
    Cloudflare `403`s are kept, so a temporary block does not remove a good link.
 
-Recognised hosters: Pixeldrain, Gofile, Mediafire, Vikingfile, Datanodes,
-Rootz, 1fichier, FileKeeper, Fileknot, Archive.org, FuckingFast and Transfaze.
-Only hosters Hydra can resolve without a paid debrid account are written to
-the source; Transfaze and 1fichier are recognised but skipped. In practice
-Lewdzone currently uses the first six. Pixeldrain and Gofile are the most
-reliable; Mediafire, Vikingfile and Datanodes sit behind bot protection or a
-server-side unlock and fail more often. Fileknot is supported through its
-direct CDN URLs; its temporary tokens are refreshed on every scheduled run.
+Allowed hosters: Pixeldrain, Gofile, Mediafire, Vikingfile, Datanodes,
+Buzzheavier, FuckingFast and Rootz. Hydra Library rejects Fileknot, Transfaze,
+1fichier, FileKeeper and Archive.org with `INVALID_URI_HOSTER`, so those links
+are skipped even when the launcher itself can open them. In practice Lewdzone
+currently uses the first five. Pixeldrain and Gofile are the most reliable;
+Mediafire, Vikingfile and Datanodes sit behind bot protection or a server-side
+unlock and fail more often.
+
+Lewdzone's current game pages mostly expose Fileknot and Transfaze. Both are
+rejected by Hydra Library, so a rebuild keeps the allowed links collected
+earlier and adds a new entry only when a page also offers an allowed hoster.
 
 ## Updating
 

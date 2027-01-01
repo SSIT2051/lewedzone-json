@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import base64
 import html
-import http.cookiejar
 import json
 import random
 import re
@@ -31,13 +30,7 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
-from urllib.request import (
-    HTTPCookieProcessor,
-    HTTPRedirectHandler,
-    Request,
-    build_opener,
-    urlopen,
-)
+from urllib.request import Request, urlopen
 
 BASE_URL = "https://lewdzone.com"
 SITEMAP_INDEX = f"{BASE_URL}/sitemap.xml"
@@ -71,11 +64,7 @@ HOSTS: dict[str, dict[str, Any]] = {
     },
     "datanodes": {"label": "Datanodes", "domains": ("datanodes.to",)},
     "rootz": {"label": "Rootz", "domains": ("rootz.so",)},
-    "1fichier": {"label": "1fichier", "domains": ("1fichier.com",)},
-    "filekeeper": {"label": "FileKeeper", "domains": ("filekeeper.net",)},
-    "fileknot": {"label": "Fileknot", "domains": ("fileknot.io",)},
-    "transfaze": {"label": "Transfaze", "domains": ("transfaze.com",)},
-    "archive": {"label": "Archive.org", "domains": ("archive.org",)},
+    "buzzheavier": {"label": "Buzzheavier", "domains": ("buzzheavier.com",)},
     "fuckingfast": {
         "label": "FuckingFast",
         "domains": ("fuckingfast.co", "fuckingfast.net"),
@@ -83,9 +72,9 @@ HOSTS: dict[str, dict[str, Any]] = {
 }
 HOST_ORDER = {name: index for index, name in enumerate(HOSTS)}
 
-# Hosters Hydra can resolve without a paid debrid account. Transfaze and
-# 1fichier are recognised so they can be skipped, but they are not source
-# targets: Hydra has no downloader for them.
+# Hydra Library accepts only these free hosters. Anything else makes the
+# source fail submission with INVALID_URI_HOSTER, even if the launcher itself
+# can open the link.
 HYDRA_SUPPORTED_HOSTS = frozenset(
     {
         "pixeldrain",
@@ -94,9 +83,7 @@ HYDRA_SUPPORTED_HOSTS = frozenset(
         "vikingfile",
         "datanodes",
         "rootz",
-        "filekeeper",
-        "fileknot",
-        "archive",
+        "buzzheavier",
         "fuckingfast",
     }
 )
@@ -326,98 +313,6 @@ def normalize_hoster_url(url: str) -> str:
     return urlunsplit(parts)
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def resolve_fileknot(url: str) -> str:
-    """Follow Fileknot's free-download handshake to the CDN file URL."""
-    parts = urlsplit(url)
-    if (parts.hostname or "").lower() not in {"fileknot.io", "www.fileknot.io"}:
-        return url
-    opener = build_opener(
-        HTTPCookieProcessor(http.cookiejar.CookieJar()), _NoRedirect()
-    )
-    request = Request(url, headers=HEADERS)
-    try:
-        with opener.open(request, timeout=45) as response:
-            page = response.read().decode("utf-8", "ignore")
-    except (HTTPError, URLError, TimeoutError):
-        return url
-
-    match = re.search(r'var nextLink = "([^"]+)"', page)
-    if not match:
-        return url
-    try:
-        next_url = json.loads(f'"{match.group(1)}"')
-    except json.JSONDecodeError:
-        return url
-
-    # Fileknot only redirects to its CDN after the 15-second free-download
-    # countdown has elapsed; requesting earlier just returns the page again.
-    time.sleep(16)
-    try:
-        with opener.open(Request(next_url, headers=HEADERS), timeout=45) as response:
-            location = response.geturl()
-            content_type = response.headers.get("Content-Type", "")
-    except HTTPError as error:
-        location = error.headers.get("Location", "")
-        content_type = error.headers.get("Content-Type", "")
-    except (URLError, TimeoutError):
-        return url
-
-    hostname = (urlsplit(location).hostname or "").lower()
-    if hostname and hostname != "fileknot.io" and "fileknot.io" in hostname:
-        return location
-    if content_type and not content_type.startswith("text/html"):
-        return location
-    return url
-
-
-def fileknot_page_url(url: str) -> str | None:
-    """Turn a Fileknot CDN URL back into its download page URL."""
-    parts = urlsplit(url)
-    hostname = (parts.hostname or "").lower()
-    if hostname == "fileknot.io":
-        return url
-    if not hostname.endswith(".fileknot.io"):
-        return None
-    prefix = "/token/download/free"
-    if not parts.path.startswith(prefix):
-        return None
-    return urlunsplit(("https", "fileknot.io", parts.path[len(prefix) :], "", ""))
-
-
-def refresh_fileknot_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Refresh CDN tokens for Fileknot entries already in the source."""
-    pages = sorted(
-        {
-            page
-            for entry in entries
-            for uri in entry.get("uris") or []
-            if (page := fileknot_page_url(uri))
-        }
-    )
-    if not pages:
-        return entries
-
-    log(f"Refreshing {len(pages)} Fileknot download links...")
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        refreshed = dict(zip(pages, pool.map(resolve_fileknot, pages)))
-    for entry in entries:
-        uris = []
-        for uri in entry.get("uris") or []:
-            page = fileknot_page_url(uri)
-            replacement = refreshed.get(page or "")
-            if replacement and (urlsplit(replacement).hostname or "") != "fileknot.io":
-                uris.append(replacement)
-            else:
-                uris.append(uri)
-        entry["uris"] = uris
-    return entries
-
-
 def downloader_for_url(url: str) -> str | None:
     try:
         parsed = urlsplit(url)
@@ -437,36 +332,18 @@ def downloader_for_url(url: str) -> str | None:
             return None
         if name == "mediafire" and (len(segments) < 2 or segments[0] != "file"):
             return None
-        if name == "archive" and not parsed.path.startswith("/download/"):
-            return None
         return name
     return None
 
 
-def is_direct_fileknot(url: str) -> bool:
-    """Fileknot page URLs need a browser handshake; only CDN URLs are usable."""
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return False
-    hostname = (parts.hostname or "").lower()
-    return hostname.endswith(".fileknot.io") and parts.path.startswith(
-        "/token/download/free"
-    )
-
-
 def is_usable_uri(url: str) -> bool:
     host = downloader_for_url(url)
-    if host is None or host not in HYDRA_SUPPORTED_HOSTS:
-        return False
-    if host == "fileknot":
-        return is_direct_fileknot(url)
-    return True
+    return host is not None and host in HYDRA_SUPPORTED_HOSTS
 
 
 # Hosters that Hydra resolves locally. They are the most reliable choices, so
 # they are kept ahead of server-unlocked hosters when both are available.
-RELIABLE_HOSTS = frozenset({"pixeldrain", "gofile", "fileknot"})
+RELIABLE_HOSTS = frozenset({"pixeldrain", "gofile"})
 
 # Hosters whose file pages can be checked without a browser. Datanodes and
 # gofile are skipped: their APIs require a browser or a guest token.
@@ -914,19 +791,11 @@ def resolve_tokens(
             if start and start.get("ok") and start.get("ticket")
         ]
         results = list(executor.map(lambda pair: reveal_token(*pair), pairs))
-        revealed = []
         for (token, _), result in zip(pairs, results):
             if result and result.get("ok") and result.get("url"):
                 url = normalize_hoster_url(str(result["url"]).strip().strip("\r\n"))
-                revealed.append((token, url))
-        resolved = list(
-            executor.map(
-                lambda pair: (pair[0], resolve_fileknot(pair[1])), revealed
-            )
-        )
-        for token, url in resolved:
-            if url.startswith("http") and is_usable_uri(url):
-                cache[token] = url
+                if url.startswith("http") and is_usable_uri(url):
+                    cache[token] = url
 
     with ThreadPoolExecutor(max_workers=batch_size) as executor:
         done = 0
@@ -1411,12 +1280,6 @@ def run_incremental(
             for entry in load_existing_entries(args.output)
             if entry.get("repackLinkSource") in current
         ]
-        before = json.dumps(existing, sort_keys=True)
-        existing = refresh_fileknot_entries(existing)
-        if json.dumps(existing, sort_keys=True) != before:
-            code = write_source(existing, args)
-            if code != 0:
-                return code
         save_lastmods(
             args.state, {url: state.get(url, "") for url in current}
         )
@@ -1440,7 +1303,6 @@ def run_incremental(
         if entry.get("repackLinkSource") not in changed_urls
         or entry.get("repackLinkSource") not in new_sources
     ]
-    existing = refresh_fileknot_entries(existing)
     entries = merge_entries(existing, new_entries)
     log(
         f"Kept {len(existing)} existing entries; "
@@ -1501,7 +1363,6 @@ def main() -> int:
             for entry in load_existing_entries(args.output)
             if entry.get("repackLinkSource") in current_urls
         ]
-    existing = refresh_fileknot_entries(existing)
     new_sources = {entry.get("repackLinkSource") for entry in entries}
     existing = [
         entry
