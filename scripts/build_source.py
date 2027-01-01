@@ -1311,6 +1311,9 @@ def merge_entries(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def write_source(entries: list[dict[str, Any]], args: argparse.Namespace) -> int:
+    # Keep the final write safe even when entries came from an older source
+    # file: drop unsupported or unresolved hoster URLs before validation.
+    entries = apply_hoster_policy(entries, keep_all_hosters=True)
     problems = validate(entries)
     if len(entries) < 30 and not args.allow_small:
         for problem in problems:
