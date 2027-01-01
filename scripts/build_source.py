@@ -550,7 +550,9 @@ def load_link_cache(path: Path) -> dict[str, dict[str, Any]]:
 def save_link_cache(path: Path, links: dict[str, dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"updated": datetime.now(timezone.utc).isoformat(), "links": links}
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    temporary.replace(path)
 
 
 def select_hoster_uris(
@@ -572,7 +574,7 @@ def apply_hoster_policy(
     kept: list[dict[str, Any]] = []
     for entry in entries:
         uris = select_hoster_uris(
-            entry["uris"], keep_all_hosters=keep_all_hosters
+            entry.get("uris") or [], keep_all_hosters=keep_all_hosters
         )
         if not uris:
             continue
@@ -1219,7 +1221,9 @@ def save_lastmods(path: Path, lastmods: dict[str, str]) -> None:
         "updated": datetime.now(timezone.utc).isoformat(),
         "games": lastmods,
     }
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    temporary.replace(path)
 
 
 def load_existing_entries(path: Path) -> list[dict[str, Any]]:
